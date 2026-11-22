@@ -394,6 +394,31 @@ GC_INNER int GC_unmap_threshold = MUNMAP_THRESHOLD;
 
 /* Unmap blocks that haven't been recently touched.  This is the only way */
 /* way blocks are ever unmapped.                                          */
+/* KSP: return every free heap block of at least min_bytes to the OS now (no collection). Called by the  */
+/* game-side plugin, e.g. on scene changes. Returns the number of bytes unmapped.                                           */
+GC_API size_t GC_CALL GC_ksp_unmap_free(size_t min_bytes)
+{
+    size_t total = 0;
+    int i;
+    DCL_LOCK_STATE;
+
+    LOCK();
+    for (i = 0; i <= N_HBLK_FLS; ++i) {
+      struct hblk * h;
+      hdr * hhdr;
+
+      for (h = GC_hblkfreelist[i]; 0 != h; h = hhdr -> hb_next) {
+        hhdr = HDR(h);
+        if (!IS_MAPPED(hhdr) || hhdr -> hb_sz < min_bytes) continue;
+        GC_unmap((ptr_t)h, hhdr -> hb_sz);
+        hhdr -> hb_flags |= WAS_UNMAPPED;
+        total += hhdr -> hb_sz;
+      }
+    }
+    UNLOCK();
+    return total;
+}
+
 GC_INNER void GC_unmap_old(void)
 {
     word sz;
@@ -411,6 +436,7 @@ GC_INNER void GC_unmap_old(void)
 #   define UNMAP_THRESHOLD 6
 #endif
 
+    if (GC_unmap_threshold == 0) return; /* KSP: unmapping disabled */
     for (i = 0; i <= N_HBLK_FLS; ++i) {
       struct hblk * h;
       hdr * hhdr;
@@ -419,7 +445,8 @@ GC_INNER void GC_unmap_old(void)
         hhdr = HDR(h);
         if (!IS_MAPPED(hhdr)) continue;
 
-        threshold = (unsigned short)(GC_gc_no - UNMAP_THRESHOLD);
+        /* KSP: Unity's constant replaced by the upstream variable (default MUNMAP_THRESHOLD = 6). */
+        threshold = (unsigned short)(GC_gc_no - GC_unmap_threshold);
         last_rec = hhdr -> hb_last_reclaimed;
         if ((last_rec > GC_gc_no || last_rec < threshold)
             && threshold < GC_gc_no /* not recently wrapped */) {

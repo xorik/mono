@@ -109,6 +109,8 @@ GC_API void GC_CALL GC_push_finalizer_structures(void)
 /* current size.  May be a no-op.                                       */
 /* *table is a pointer to an array of hash headers.  If we succeed, we  */
 /* update both *table and *log_size_ptr.  Lock is held.                 */
+GC_API int GC_ksp_no_grow_gc = 0;
+
 STATIC void GC_grow_table(struct hash_chain_entry ***table,
                           signed_word *log_size_ptr, word *entries_ptr)
 {
@@ -126,7 +128,8 @@ STATIC void GC_grow_table(struct hash_chain_entry ***table,
     /* be deleted by enforcing a collection.  Ignored for small tables. */
     /* In incremental mode we skip this optimization, as we want to     */
     /* avoid triggering a full GC whenever possible.                    */
-    if (log_old_size >= GC_ON_GROW_LOG_SIZE_MIN && !GC_incremental) {
+    /* KSP: GC_ksp_no_grow_gc=1 skips the forced full GC (Unity case 1143739, bdwgc 35a51fc). */
+    if (log_old_size >= GC_ON_GROW_LOG_SIZE_MIN && !GC_incremental && !GC_ksp_no_grow_gc) {
       IF_CANCEL(int cancel_state;)
 
       DISABLE_CANCEL(cancel_state);

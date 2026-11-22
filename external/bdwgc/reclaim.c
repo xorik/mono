@@ -622,6 +622,49 @@ STATIC void GC_clear_fl_links(void **flp)
  * Perform GC_reclaim_block on the entire heap, after first clearing
  * small object free lists (if we are not just looking for leaks).
  */
+/* KSP: GC_ksp_reclaim_fullest=1 sorts every reclaim list by live count, fullest first   */
+/* (merge sort on hb_next). Default 0 = bdwgc order (reverse address order of GC_apply_to_all_blocks). */
+GC_API int GC_ksp_reclaim_fullest = 0;
+
+static struct hblk *GC_ksp_merge_by_marks(struct hblk *a, struct hblk *b)
+{
+    struct hblk *head = 0, **tail = &head;
+    while (a && b) {
+        hdr *ha = HDR(a), *hb = HDR(b);
+        if (ha -> hb_n_marks >= hb -> hb_n_marks) { *tail = a; tail = &ha -> hb_next; a = ha -> hb_next; }
+        else { *tail = b; tail = &hb -> hb_next; b = hb -> hb_next; }
+    }
+    *tail = a ? a : b;
+    return head;
+}
+
+static struct hblk *GC_ksp_sort_by_marks(struct hblk *list)
+{
+    /* bottom-up merge sort: bins[i] holds a sorted run of 2^i blocks; O(n log n), no allocation */
+    struct hblk *bins[64] = { 0 };
+    int i, maxb = 0;
+    while (list) {
+        struct hblk *one = list;
+        hdr *h = HDR(one);
+        list = h -> hb_next; h -> hb_next = 0;
+        for (i = 0; i < 63 && bins[i]; ++i) { one = GC_ksp_merge_by_marks(bins[i], one); bins[i] = 0; }
+        bins[i] = one; if (i > maxb) maxb = i;
+    }
+    for (i = 0; i <= maxb; ++i) if (bins[i]) list = GC_ksp_merge_by_marks(bins[i], list);
+    return list;
+}
+
+static void GC_ksp_sort_reclaim_lists(void)
+{
+    unsigned kind; size_t sz;
+    for (kind = 0; kind < GC_n_kinds; kind++) {
+        struct hblk **rlist = GC_obj_kinds[kind].ok_reclaim_list;
+        if (rlist == 0) continue;
+        for (sz = 1; sz <= MAXOBJGRANULES; sz++)
+            if (rlist[sz] && HDR(rlist[sz]) -> hb_next) rlist[sz] = GC_ksp_sort_by_marks(rlist[sz]);
+    }
+}
+
 GC_INNER void GC_start_reclaim(GC_bool report_if_found)
 {
     unsigned kind;
@@ -661,6 +704,7 @@ GC_INNER void GC_start_reclaim(GC_bool report_if_found)
   /* Go through all heap blocks (in hblklist) and reclaim unmarked objects */
   /* or enqueue the block for later processing.                            */
     GC_apply_to_all_blocks(GC_reclaim_block, (word)report_if_found);
+    if (GC_ksp_reclaim_fullest && !report_if_found) GC_ksp_sort_reclaim_lists();
 
 # ifdef EAGER_SWEEP
     /* This is a very stupid thing to do.  We make it possible anyway,  */

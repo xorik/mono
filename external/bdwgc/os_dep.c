@@ -2373,7 +2373,9 @@ void * os2_alloc(size_t bytes)
                            /* testing.  Otherwise all addresses tend to */
                            /* end up in first 4GB, hiding bugs.         */
 # else
-#   define GC_mem_top_down 0
+    /* KSP: runtime switch (MONO_KSP_GC_TOP_DOWN=1 -> MEM_TOP_DOWN). Under Wine the heap otherwise sits in the */
+    /* first 2-4 GB, where any small integer / hash / index in a conservatively scanned word looks like a heap pointer.  */
+    GC_API DWORD GC_mem_top_down = 0;
 # endif /* !GC_USE_MEM_TOP_DOWN */
 
   ptr_t GC_win32_get_mem(size_t bytes)
@@ -2533,6 +2535,9 @@ STATIC ptr_t GC_unmap_end(ptr_t start, size_t bytes)
 /* We assume that GC_remap is called on exactly the same range  */
 /* as a previous call to GC_unmap.  It is safe to consistently  */
 /* round the endpoints in both places.                          */
+/* KSP: decommit / recommit counters (bytes, calls) for unmap-age tuning; read via mono_ksp_gc_unmap_stats. */
+GC_API unsigned long long GC_ksp_unmap_bytes = 0, GC_ksp_unmap_calls = 0, GC_ksp_remap_bytes = 0, GC_ksp_remap_calls = 0;   /* initialisers: GC_API alone is only a declaration */
+
 GC_INNER void GC_unmap(ptr_t start, size_t bytes)
 {
     ptr_t start_addr = GC_unmap_start(start, bytes);
@@ -2540,6 +2545,7 @@ GC_INNER void GC_unmap(ptr_t start, size_t bytes)
     word len = end_addr - start_addr;
 
     if (0 == start_addr) return;
+    GC_ksp_unmap_bytes += len; GC_ksp_unmap_calls++;
 #   ifdef USE_WINALLOC
       while (len != 0) {
           MEMORY_BASIC_INFORMATION mem_info;
@@ -2591,6 +2597,7 @@ GC_INNER void GC_remap(ptr_t start, size_t bytes)
     ptr_t end_addr = GC_unmap_end(start, bytes);
     word len = end_addr - start_addr;
     if (0 == start_addr) return;
+    GC_ksp_remap_bytes += len; GC_ksp_remap_calls++;
 
     /* FIXME: Handle out-of-memory correctly (at least for Win32)       */
 #   ifdef USE_WINALLOC
