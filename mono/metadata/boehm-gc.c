@@ -11,6 +11,10 @@
 #include "config.h"
 
 #include <string.h>
+#ifndef HOST_WIN32
+#include <dlfcn.h>
+#include <stdio.h>
+#endif
 
 #define GC_I_HIDE_POINTERS
 #include <mono/metadata/gc-internals.h>
@@ -160,6 +164,16 @@ ksp_write_gc_info_file (void)
 	if (h == INVALID_HANDLE_VALUE) return;
 	WriteFile (h, ksp_gc_info, (DWORD)strlen (ksp_gc_info), &w, NULL); WriteFile (h, "\r\n", 2, &w, NULL);
 	CloseHandle (h);
+#else
+	/* KSP native: ksp-mono-gc.txt next to libmonobdwgc-2.0.{dylib,so} (dladdr) */
+	Dl_info di; char path [4096]; const char *slash; size_t dir; FILE *f;
+	if (!dladdr ((void*)&ksp_write_gc_info_file, &di) || !di.dli_fname) return;
+	slash = strrchr (di.dli_fname, '/'); if (!slash) return;
+	dir = (size_t)(slash - di.dli_fname) + 1;
+	if (dir + 16 >= sizeof (path)) return;
+	memcpy (path, di.dli_fname, dir); strcpy (path + dir, "ksp-mono-gc.txt");
+	f = fopen (path, "w"); if (!f) return;
+	fprintf (f, "%s\n", ksp_gc_info); fclose (f);
 #endif
 }
 
@@ -167,7 +181,13 @@ MONO_API int mono_ksp_gc_set_unmap_age (int age) { int old = GC_unmap_threshold;
 extern unsigned long long GC_ksp_unmap_bytes, GC_ksp_unmap_calls, GC_ksp_remap_bytes, GC_ksp_remap_calls;   /* bdwgc os_dep.c */
 /* out[0..5]: unmapped bytes, unmap calls, remapped (recommitted) bytes, remap calls, current age, GC count (cumulative since start) */
 MONO_API void mono_ksp_gc_unmap_stats (gint64 *out) { out [0] = GC_ksp_unmap_bytes; out [1] = GC_ksp_unmap_calls; out [2] = GC_ksp_remap_bytes; out [3] = GC_ksp_remap_calls; out [4] = GC_unmap_threshold; out [5] = GC_get_gc_no (); }
+#ifdef HOST_WIN32
 extern unsigned long GC_mem_top_down; /* bdwgc os_dep.c (DWORD) */
+#else
+/* KSP native (macOS/Linux): bdwgc has no MEM_TOP_DOWN outside Windows. Not needed there: x86_64 macOS maps above the 4 GB
+ * __PAGEZERO and Linux mmap is already top-down (0x7f..), so small integers never alias the heap. Reported as top_down=0. */
+static unsigned long GC_mem_top_down;
+#endif
 
 static int
 ksp_env_int (const char *name, int def)
@@ -331,8 +351,10 @@ mono_gc_base_init (void)
 	ksp_long_descr = ksp_env_int ("MONO_KSP_GC_LONG_DESCR", 0);
 	GC_ksp_reclaim_fullest = ksp_env_int ("MONO_KSP_GC_RECLAIM_FULLEST", 0);
 	GC_ksp_no_grow_gc = ksp_env_int ("MONO_KSP_GC_NO_GROW_GC", 0);
+#ifdef HOST_WIN32
 	if (ksp_env_int ("MONO_KSP_GC_TOP_DOWN", KSP_RELEASE_DEFAULTS ? 1 : 0))
 		GC_mem_top_down = 0x00100000; /* MEM_TOP_DOWN: heap sections at the top of the address space */
+#endif
 #endif
 
 	GC_init ();

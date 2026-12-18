@@ -57,7 +57,7 @@ mono_dead_letter_dealloc (id self, SEL _cmd)
 {
 	struct objc_super super;
 	super.receiver = self;
-	super.class = nsobject;
+	super.super_class = nsobject; /* KSP native: modern SDK objc_super has no .class (same field) */
 	objc_msgSendSuper (&super, dealloc);
 
 	mono_thread_info_detach ();
