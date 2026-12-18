@@ -217,6 +217,13 @@ static SgenArrayList allocated_blocks = SGEN_ARRAY_LIST_INIT (NULL, sgen_array_l
 /* non-allocated block free-list */
 static void *empty_blocks = NULL;
 static size_t num_empty_blocks = 0;
+#ifdef HOST_WIN32
+/* GAME-39: decommitted empty blocks, see ksp_ms_decommit_empty */
+#define KSP_MS_DECOMMITTED ((mword)0x4b5350444543ull)   /* "KSPDEC" in the second word of an empty block */
+static size_t ksp_ms_page;
+volatile gint64 sgen_ksp_ms_decommit_bytes, sgen_ksp_ms_recommit_bytes;
+static volatile size_t ksp_ms_decommitted_blocks;   /* gauge: empty blocks currently decommitted (GAME-39 frag log) */
+#endif
 static gboolean compact_blocks = FALSE;
 
 /*
@@ -406,6 +413,15 @@ ms_get_empty_block (void)
 	SGEN_ATOMIC_ADD_P (num_empty_blocks, -1);
 
 	*(void**)block = NULL;
+#ifdef HOST_WIN32
+	if (((mword *)block) [1] == KSP_MS_DECOMMITTED) {   /* GAME-39: lazily recommit a decommitted empty block */
+		if (!VirtualAlloc ((char *)block + ksp_ms_page, ms_block_size - ksp_ms_page, MEM_COMMIT, PAGE_READWRITE))
+			g_error ("KSP: recommit of an SGen major block failed");
+		((mword *)block) [1] = 0;
+		sgen_ksp_ms_recommit_bytes += ms_block_size - ksp_ms_page;
+		SGEN_ATOMIC_ADD_P (ksp_ms_decommitted_blocks, -1);
+	}
+#endif
 
 	g_assert (!((mword)block & (ms_block_size - 1)));
 
@@ -1566,6 +1582,11 @@ static size_t *sweep_num_blocks;
 static volatile size_t num_major_sections_before_sweep;
 static volatile size_t num_major_sections_freed_in_sweep;
 
+/* KSP (GAME-39): fragmentation stats of the last finished sweep, logged by ksp_log_pause (sgen-gc.c). Logging only. */
+static size_t ksp_sweep_pinned_used, ksp_sweep_pinned_avail, ksp_sweep_pinned_blocks;   /* blocks left out of sweep_slots_* */
+static volatile size_t ksp_sweeps_started, ksp_sweep_done_gc;
+static size_t ksp_sweep_used, ksp_sweep_avail, ksp_sweep_blocks, ksp_sweep_freed;
+
 static void
 sgen_worker_clear_free_block_lists (WorkerData *worker)
 {
@@ -1607,6 +1628,7 @@ sweep_start (void)
 
 	for (i = 0; i < num_block_obj_sizes; ++i)
 		sweep_slots_available [i] = sweep_slots_used [i] = sweep_num_blocks [i] = 0;
+	ksp_sweep_pinned_used = ksp_sweep_pinned_avail = ksp_sweep_pinned_blocks = 0;
 
 	/* clear all the free lists */
 	for (i = 0; i < MS_BLOCK_TYPE_MAX; ++i) {
@@ -1732,6 +1754,10 @@ ensure_block_is_checked_for_sweeping (guint32 block_index, gboolean wait, gboole
 			++sweep_num_blocks [obj_size_index];
 			sweep_slots_used [obj_size_index] += nused;
 			sweep_slots_available [obj_size_index] += count;
+		} else {   /* KSP (GAME-39) frag log */
+			++ksp_sweep_pinned_blocks;
+			ksp_sweep_pinned_used += (size_t)nused * block->obj_size;
+			ksp_sweep_pinned_avail += (size_t)count * block->obj_size;
 		}
 
 		/*
@@ -1846,10 +1872,12 @@ sweep_job_func (void *thread_data_untyped, SgenThreadPoolJob *job)
 static void
 sweep_finish (void)
 {
-	mword used_slots_size = 0;
+	mword used_slots_size = 0, ksp_avail = 0, ksp_blocks = 0;
 	int i;
 
 	for (i = 0; i < num_block_obj_sizes; ++i) {
+		ksp_avail += sweep_slots_available [i] * block_obj_sizes [i];
+		ksp_blocks += sweep_num_blocks [i];
 		float usage = (float)sweep_slots_used [i] / (float)sweep_slots_available [i];
 		if (sweep_num_blocks [i] > 5 && usage < evacuation_threshold) {
 			evacuate_block_obj_sizes [i] = TRUE;
@@ -1866,6 +1894,13 @@ sweep_finish (void)
 
 	sgen_memgov_major_post_sweep (used_slots_size);
 
+	ksp_sweep_used = used_slots_size + ksp_sweep_pinned_used;
+	ksp_sweep_avail = ksp_avail + ksp_sweep_pinned_avail;
+	ksp_sweep_blocks = ksp_blocks + ksp_sweep_pinned_blocks;
+	ksp_sweep_freed = num_major_sections_freed_in_sweep;
+	mono_memory_write_barrier ();
+	ksp_sweep_done_gc = ksp_sweeps_started;
+
 	set_sweep_state (SWEEP_STATE_SWEPT, SWEEP_STATE_COMPACTING);
 	if (concurrent_sweep)
 		binary_protocol_concurrent_sweep_end (sgen_timestamp ());
@@ -1880,6 +1915,7 @@ major_sweep (void)
 
 	num_major_sections_before_sweep = num_major_sections;
 	num_major_sections_freed_in_sweep = 0;
+	ksp_sweeps_started++;   /* GAME-39 frag log: one sweep per major collection */
 
 	SGEN_ASSERT (0, !sweep_job, "We haven't finished the last sweep?");
 	if (concurrent_sweep) {
@@ -2163,12 +2199,56 @@ compare_pointers (const void *va, const void *vb) {
 /*
  * This is called with sweep completed and the world stopped.
  */
+#ifdef HOST_WIN32
+/* KSP (GAME-39): upstream SGen never returns empty major blocks to the OS on Windows (mono_vfree cannot free the middle of a
+ * VirtualAlloc region), and ms_free_block memsets them, so every page of the peak heap stays committed and dirty for the
+ * rest of the game. Instead, decommit the body of empty blocks (all pages but the first, which keeps the free-list link and a
+ * marker) and recommit lazily in ms_get_empty_block. Recommitted pages read as zero, as the free list expects. */
+static size_t
+ksp_ms_decommit_empty (size_t keep)
+{
+	size_t n = 0, kept = 0, bytes = 0;
+	void *block;
+	if (!ksp_ms_page)
+		ksp_ms_page = mono_pagesize ();
+	if (ms_block_size <= ksp_ms_page)
+		return 0;
+	for (block = empty_blocks; block; block = *(void**)block) {
+		mword *w = (mword *)block;
+		if (kept < keep) { kept++; continue; }
+		if (w [1] == KSP_MS_DECOMMITTED)
+			continue;
+		if (VirtualFree ((char *)block + ksp_ms_page, ms_block_size - ksp_ms_page, MEM_DECOMMIT)) {
+			w [1] = KSP_MS_DECOMMITTED;
+			bytes += ms_block_size - ksp_ms_page;
+			n++;
+		}
+	}
+	sgen_ksp_ms_decommit_bytes += bytes;
+	SGEN_ATOMIC_ADD_P (ksp_ms_decommitted_blocks, n);
+	return bytes;
+}
+
+/* called by mono_ksp_gc_unmap_free (sgen-mono.c) with the GC lock held */
+size_t
+sgen_ksp_ms_release_empty_blocks (void)
+{
+	major_finish_sweep_checking ();
+	return ksp_ms_decommit_empty (0);
+}
+#endif
+
 static void
 major_free_swept_blocks (size_t section_reserve)
 {
 	SGEN_ASSERT (0, sweep_state == SWEEP_STATE_SWEPT, "Sweeping must have finished before freeing blocks");
 
-#if defined(HOST_WIN32) || defined(HOST_ORBIS) || defined (HOST_WASM)
+#if defined(HOST_WIN32)
+		/* KSP (GAME-39): decommit instead of free (see ksp_ms_decommit_empty); keep section_reserve blocks committed */
+		ksp_ms_decommit_empty (section_reserve);
+		return;
+#endif
+#if defined(HOST_ORBIS) || defined (HOST_WASM)
 		/*
 		 * sgen_free_os_memory () asserts in mono_vfree () because windows doesn't like freeing the middle of
 		 * a VirtualAlloc ()-ed block.
@@ -2357,6 +2437,27 @@ major_get_used_size (void)
 	} END_FOREACH_BLOCK_NO_LOCK;
 
 	return size;
+}
+
+/* KSP (GAME-39): counters for the per-major fragmentation line of ksp_log_pause (sgen-gc.c). O(1), no heap walk, no locks;
+ * the sweep values come from the last *finished* sweep (v[1]): with concurrent sweep that may still be the previous major's. */
+void
+sgen_ksp_ms_frag_stats (size_t v [9])
+{
+	v [0] = ksp_sweeps_started;     /* major collections (sweeps started) */
+	v [1] = ksp_sweep_done_gc;      /* which of them the sweep values below belong to */
+	mono_memory_read_barrier ();
+	v [2] = ksp_sweep_used;         /* live bytes in non-empty major blocks after that sweep (marked slots x slot size) */
+	v [3] = ksp_sweep_avail;        /* slot capacity of those blocks in bytes */
+	v [4] = ksp_sweep_blocks;       /* blocks that survived that sweep */
+	v [5] = ksp_sweep_freed;        /* blocks that sweep emptied */
+	v [6] = num_empty_blocks;       /* empty blocks held on the free list now (not counted in num_major_sections) */
+#ifdef HOST_WIN32
+	v [7] = ksp_ms_decommitted_blocks;   /* ... of which decommitted (only their first page stays committed) */
+#else
+	v [7] = 0;
+#endif
+	v [8] = ms_block_size;
 }
 
 /* FIXME: return number of bytes, not of sections */

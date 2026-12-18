@@ -918,10 +918,17 @@ mono_unity_get_unitytls_interface()
 }
 
 // gc
+#if defined(HAVE_SGEN_GC)
+void mono_sgen_unity_gc_enable (void); void mono_sgen_unity_gc_disable (void); int mono_sgen_unity_gc_is_disabled (void);
+void mono_sgen_unity_stop_world (void); void mono_sgen_unity_start_world (void);
+void mono_sgen_unity_heap_foreach (void (*cb) (gpointer, gpointer, gpointer), gpointer user);
+#endif
 MONO_API void mono_unity_gc_enable()
 {
 #if HAVE_BDWGC_GC
 	GC_enable();
+#elif defined(HAVE_SGEN_GC)
+	mono_sgen_unity_gc_enable ();
 #else
 	g_assert_not_reached ();
 #endif
@@ -931,6 +938,8 @@ MONO_API void mono_unity_gc_disable()
 {
 #if HAVE_BDWGC_GC
 	GC_disable();
+#elif defined(HAVE_SGEN_GC)
+	mono_sgen_unity_gc_disable ();
 #else
 	g_assert_not_reached ();
 #endif
@@ -940,6 +949,8 @@ MONO_API int mono_unity_gc_is_disabled()
 {
 #if HAVE_BDWGC_GC
 	return GC_is_disabled ();
+#elif defined(HAVE_SGEN_GC)
+	return mono_sgen_unity_gc_is_disabled ();
 #else
 	g_assert_not_reached ();
 	return 0;
@@ -1807,6 +1818,8 @@ mono_unity_stop_gc_world()
 {
 #if HAVE_BDWGC_GC
 	GC_stop_world_external();
+#elif defined(HAVE_SGEN_GC)
+	mono_sgen_unity_stop_world ();
 #else
 	g_assert_not_reached();
 #endif
@@ -1817,6 +1830,8 @@ mono_unity_start_gc_world()
 {
 #if HAVE_BDWGC_GC
 	GC_start_world_external();
+#elif defined(HAVE_SGEN_GC)
+	mono_sgen_unity_start_world ();
 #else
 	g_assert_not_reached();
 #endif
@@ -1843,6 +1858,11 @@ mono_unity_gc_heap_foreach(GFunc callback, gpointer user_data)
 	ctx.user_data = user_data;
 
 	GC_foreach_heap_section(&ctx, handle_gc_heap_chunk);
+#elif defined(HAVE_SGEN_GC)
+	execution_ctx ctx;
+	ctx.callback = callback;
+	ctx.user_data = user_data;
+	mono_sgen_unity_heap_foreach (handle_gc_heap_chunk, &ctx);
 #else
 	g_assert_not_reached();
 #endif
@@ -1860,6 +1880,11 @@ MONO_API void
 mono_unity_gc_handles_foreach_get_target(GFunc callback, gpointer user_data)
 {
 #if HAVE_BDWGC_GC
+	execution_ctx ctx;
+	ctx.callback = callback;
+	ctx.user_data = user_data;
+	mono_gc_strong_handle_foreach(handle_gc_handle, &ctx);
+#elif defined(HAVE_SGEN_GC)
 	execution_ctx ctx;
 	ctx.callback = callback;
 	ctx.user_data = user_data;

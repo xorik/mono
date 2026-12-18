@@ -40,6 +40,7 @@
 guint8 *sgen_cardtable;
 
 static gboolean need_mod_union;
+gboolean sgen_ksp_need_mod_union;   /* GAME-39: mirror for the inline barrier in sgen-mono.c */
 
 #ifdef HEAVY_STATISTICS
 guint64 marked_cards;
@@ -609,6 +610,7 @@ sgen_card_table_init (SgenRememberedSet *remset)
 	remset->wbarrier_range_copy = sgen_card_table_wbarrier_range_copy;
 
 	need_mod_union = sgen_get_major_collector ()->is_concurrent;
+	sgen_ksp_need_mod_union = need_mod_union;
 }
 
 #endif /*HAVE_SGEN_GC*/

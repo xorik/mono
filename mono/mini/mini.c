@@ -3177,7 +3177,13 @@ mini_method_compile (MonoMethod *method, guint32 opts, MonoDomain *domain, JitFl
 
 	cfg = g_new0 (MonoCompile, 1);
 	cfg->method = method_to_compile;
+#if defined(KSP_JIT_MEMPOOL36) && KSP_JIT_MEMPOOL36
+	/* KSP (GAME-39, build t2rel2m, A/B only): 36 KB chunks > Wine LFH max bin (0x8000), so the per-method temporary
+	 * JIT pools stay out of the 8 KB bin shared with permanent mempool chunks (see mempool.c get_next_size) */
+	cfg->mempool = mono_mempool_new_size (36 * 1024);
+#else
 	cfg->mempool = mono_mempool_new ();
+#endif
 	cfg->opt = opts;
 	cfg->run_cctors = run_cctors;
 	cfg->domain = domain;

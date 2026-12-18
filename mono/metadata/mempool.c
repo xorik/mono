@@ -245,8 +245,16 @@ get_next_size (MonoMemPool *pool, int size)
 	while (target < size) {
 		target += target / 2;
 	}
+#if defined(KSP_JIT_MEMPOOL36) && KSP_JIT_MEMPOOL36
+	/* KSP (GAME-39, build t2rel2m): a pool created bigger than a page keeps its chunk size; pool->size of the head is its
+	 * initial size (512 / 1024 / 8192 for all other pools -> unchanged behaviour) */
+	int page = MAX (MONO_MEMPOOL_PAGESIZE, (int)pool->size);
+	if (target > page && size <= page)
+		target = page;
+#else
 	if (target > MONO_MEMPOOL_PAGESIZE && size <= MONO_MEMPOOL_PAGESIZE)
 		target = MONO_MEMPOOL_PAGESIZE;
+#endif
 	return target;
 }
 

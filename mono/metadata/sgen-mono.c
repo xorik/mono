@@ -164,11 +164,16 @@ mono_gc_wbarrier_set_arrayref (MonoArray *arr, gpointer slot_ptr, MonoObject* va
 		*(void**)slot_ptr = value;
 		return;
 	}
-	SGEN_LOG (8, "Adding remset at %p", slot_ptr);
-	if (value)
-		binary_protocol_wbarrier (slot_ptr, value, value->vtable);
-
-	sgen_get_remset ()->wbarrier_set_field ((GCObject*)arr, slot_ptr, value);
+	/* KSP (GAME-39): inline card-table barrier. UnityPlayer calls mono_gc_wbarrier_set_field for every managed field it writes;
+	 * the generic path (sgen_get_remset () -> remset->wbarrier_set_field, two calls + an indirect one) was ~2.5% of the main
+	 * thread on the pad under Rosetta. Same semantics as sgen_card_table_wbarrier_set_field (the card table is the only remset). */
+	{
+		extern gboolean sgen_ksp_need_mod_union;
+		*(void**)slot_ptr = value;
+		if (sgen_ksp_need_mod_union || sgen_ptr_in_nursery (value))
+			sgen_card_table_mark_address ((mword)slot_ptr);
+		sgen_dummy_use (value);
+	}
 }
 
 /**
@@ -952,7 +957,15 @@ mono_gc_clear_domain (MonoDomain * domain)
 void*
 mono_gc_alloc_obj (MonoVTable *vtable, size_t size)
 {
-	MonoObject *obj = sgen_alloc_obj (vtable, size);
+	/* KSP (GAME-39): UnityPlayer keeps raw pointers to delegates in native memory (PlayerLoop update delegates, AsyncGPUReadback
+	 * callbacks, Analytics, job reflection): delegates are allocated pinned (never moved). MONO_KSP_SGEN_PIN_DELEGATES=0 disables. */
+	static int pin_delegates = -1;
+	if (G_UNLIKELY (pin_delegates < 0)) {
+		char *v = g_getenv ("MONO_KSP_SGEN_PIN_DELEGATES");
+		pin_delegates = v ? atoi (v) : 1;
+		g_free (v);
+	}
+	MonoObject *obj = (pin_delegates && vtable->klass->delegate) ? sgen_alloc_obj_pinned (vtable, size) : sgen_alloc_obj (vtable, size);
 
 	if (G_UNLIKELY (mono_profiler_allocations_enabled ()) && obj)
 		MONO_PROFILER_RAISE (gc_allocation, (obj));
@@ -1509,6 +1522,8 @@ mono_gc_get_managed_allocator (MonoClass *klass, gboolean for_box, gboolean know
 	if (known_instance_size && ALIGN_TO (klass->instance_size, SGEN_ALLOC_ALIGN) >= SGEN_MAX_SMALL_OBJ_SIZE)
 		return NULL;
 	if (mono_class_has_finalizer (klass) || mono_class_is_marshalbyref (klass) || klass->has_weak_fields)
+		return NULL;
+	if (klass->delegate)	/* KSP (GAME-39): delegates go through mono_gc_alloc_obj (allocated pinned) */
 		return NULL;
 	if (klass->rank)
 		return NULL;
@@ -2834,7 +2849,9 @@ mono_gc_get_used_size (void)
 int64_t
 mono_gc_get_heap_size (void)
 {
-	return (int64_t)sgen_gc_get_total_heap_allocation ();
+	/* KSP (GAME-39): upstream returned total_alloc (OS memory ever allocated minus explicitly freed, decommitted major blocks included:
+	 * 25.8 GB in a long KSP session with an 18 GB process). Report what is actually in use as heap: nursery + major sections + LOS. */
+	return (int64_t)(sgen_nursery_size + sgen_get_major_collector ()->get_num_major_sections () * sgen_get_major_collector ()->section_size + los_memory_usage_total);
 }
 
 int64_t
@@ -2921,7 +2938,90 @@ sgen_client_metadata_for_object (GCObject *obj)
 guint32
 mono_gchandle_new (MonoObject *obj, gboolean pinned)
 {
-	return sgen_gchandle_new (obj, pinned);
+	/* KSP (GAME-39): UnityPlayer caches the raw target of every strong handle (ScriptingGCHandle.m_Object, written in
+	 * ScriptingGCHandle::Acquire) and reads it without mono_gchandle_get_target. A moving GC must therefore never move the
+	 * target of a strong handle: normal handles are created as pinned. MONO_KSP_SGEN_PIN_NORMAL=0 restores upstream behaviour. */
+	static int pin_normal = -1;
+	if (pin_normal < 0) {
+		char *v = g_getenv ("MONO_KSP_SGEN_PIN_NORMAL");
+		pin_normal = v ? atoi (v) : 1;
+		g_free (v);
+	}
+	return sgen_gchandle_new (obj, pinned || pin_normal);
+}
+
+/* ---- Unity / Boehm-only APIs that UnityPlayer imports, implemented on SGen (GAME-39) ---- */
+
+static gpointer
+ksp_strong_handle_cb (gpointer hidden, GCHandleType handle_type, int max_generation, gpointer user)
+{
+	gpointer *ctx = (gpointer *)user;
+	if (hidden && MONO_GC_HANDLE_VALID (hidden))
+		((GFunc)ctx [0]) (MONO_GC_REVEAL_POINTER (hidden, FALSE), ctx [1]);
+	return hidden;
+}
+
+/* Boehm: iterate the targets of strong (normal + pinned) handles. Caller holds no GC lock; we take it. */
+void
+mono_gc_strong_handle_foreach (GFunc func, gpointer user_data)
+{
+	gpointer ctx [2] = { (gpointer)func, user_data };
+	LOCK_GC;
+	sgen_gchandle_iterate (HANDLE_NORMAL, GENERATION_OLD, ksp_strong_handle_cb, ctx);
+	sgen_gchandle_iterate (HANDLE_PINNED, GENERATION_OLD, ksp_strong_handle_cb, ctx);
+	UNLOCK_GC;
+}
+
+/* KSP (GAME-39) release exports, same names as the Boehm build (boehm-gc.c), so the plugin works with either DLL:
+ * empty major blocks are decommitted now (no collection); age has no meaning for SGen; stats in the Boehm layout. */
+extern size_t sgen_ksp_ms_release_empty_blocks (void);
+extern volatile gint64 sgen_ksp_ms_decommit_bytes, sgen_ksp_ms_recommit_bytes;
+MONO_API guint64 mono_ksp_gc_unmap_free (guint64 min_bytes)
+{
+	size_t r;
+	LOCK_GC;
+	r = sgen_ksp_ms_release_empty_blocks ();
+	UNLOCK_GC;
+	return r;
+}
+MONO_API int mono_ksp_gc_set_unmap_age (int age) { return 0; }
+MONO_API void mono_ksp_gc_unmap_stats (gint64 *out)
+{
+	out [0] = sgen_ksp_ms_decommit_bytes; out [1] = 0; out [2] = sgen_ksp_ms_recommit_bytes; out [3] = 0; out [4] = 0;
+	out [5] = sgen_gc_collection_count (0) + sgen_gc_collection_count (1);
+}
+
+/* Boehm incremental step: SGen's concurrent mark runs on its own workers; nothing to do on the caller's thread. */
+MONO_API int
+mono_gc_collect_a_little (void)
+{
+	return 0;
+}
+
+/* GC disable (Unity GarbageCollector.GCMode): SGen cannot stop nursery collections (allocation needs them), so "disabled"
+ * blocks collections of the old generation only; see sgen_ksp_major_disabled in sgen-gc.c. */
+extern volatile int sgen_ksp_major_disabled;
+void mono_sgen_unity_gc_disable (void) { InterlockedIncrement ((gint32 *)&sgen_ksp_major_disabled); }
+void mono_sgen_unity_gc_enable (void) { if (sgen_ksp_major_disabled > 0) InterlockedDecrement ((gint32 *)&sgen_ksp_major_disabled); }
+int mono_sgen_unity_gc_is_disabled (void) { return sgen_ksp_major_disabled > 0; }
+
+/* world stop for Unity (liveness, memory snapshot): GC lock held from stop to start, as sgen_stop_world requires */
+void mono_sgen_unity_stop_world (void) { LOCK_GC; sgen_stop_world (1); }
+void mono_sgen_unity_start_world (void) { sgen_restart_world (1); UNLOCK_GC; }
+
+/* heap sections: nursery, major blocks, LOS objects (callbacks get start/size; no user data in SGen's iterators) */
+static void (*ksp_heap_cb) (gpointer, gpointer, gpointer);
+static gpointer ksp_heap_ud;
+static void ksp_block_cb (mword start, mword size) { ksp_heap_cb (ksp_heap_ud, (gpointer)start, (gpointer)(start + size)); }
+void
+mono_sgen_unity_heap_foreach (void (*cb) (gpointer user, gpointer start, gpointer end), gpointer user)
+{
+	LOCK_GC;
+	ksp_heap_cb = cb; ksp_heap_ud = user;
+	cb (user, sgen_nursery_start, sgen_nursery_end);
+	sgen_major_collector_iterate_block_ranges (ksp_block_cb);
+	sgen_los_iterate_live_block_ranges (ksp_block_cb);
+	UNLOCK_GC;
 }
 
 /**

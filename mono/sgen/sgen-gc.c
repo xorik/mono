@@ -2583,9 +2583,15 @@ gc_pump_callback (void)
 }
 #endif
 
+volatile int sgen_ksp_major_disabled = 0;   /* GAME-39, see mono_sgen_unity_gc_disable (sgen-mono.c) */
+
 void
 sgen_perform_collection (size_t requested_size, int generation_to_collect, const char *reason, gboolean wait_to_finish, gboolean stw)
 {
+	/* KSP (GAME-39): mono_unity_gc_disable blocks old-generation collections (nursery ones are needed to allocate). */
+	if (generation_to_collect == GENERATION_OLD && sgen_ksp_major_disabled > 0 && requested_size == 0 && strcmp (reason, "user request") != 0)
+		generation_to_collect = GENERATION_NURSERY;
+
 #ifdef HOST_WASM
 	g_assert (stw); //can't handle non-stw mode (IE, domain unload)
 	//we ignore wait_to_finish
@@ -3069,11 +3075,25 @@ sgen_gc_collection_count (int generation)
 size_t
 sgen_gc_get_used_size (void)
 {
+	/* KSP (GAME-39): major_collector.get_used_size walks every major block (~70 us per call at 200 MB, ms at KSP's 1.5 GB) and takes
+	 * the GC lock; Unity/KSP read it every frame (Profiler.GetMonoUsedSizeLong, GC.GetTotalMemory) -> +20 ms/frame "scripts" under SGen.
+	 * The major part only changes at collections (promotion) and through major/pinned allocations, so it is cached per collection count.
+	 * MONO_KSP_SGEN_EXACT_USED=1 restores the exact walk. */
+	static int exact = -1;
+	static gint64 cached_major = -1;
+	static int cached_at = -1;
 	gint64 tot = 0;
+	int gcs;
+	if (G_UNLIKELY (exact < 0)) { char *v = g_getenv ("MONO_KSP_SGEN_EXACT_USED"); exact = v ? atoi (v) : 0; g_free (v); }
+	gcs = sgen_gc_collection_count (0) + sgen_gc_collection_count (1);
+	if (!exact && cached_major >= 0 && cached_at == gcs)
+		return los_memory_usage + (nursery_section->end_data - nursery_section->data) + cached_major;
 	LOCK_GC;
 	tot = los_memory_usage;
 	tot += nursery_section->end_data - nursery_section->data;
-	tot += major_collector.get_used_size ();
+	cached_major = major_collector.get_used_size ();
+	cached_at = gcs;
+	tot += cached_major;
 	/* FIXME: account for pinned objects */
 	UNLOCK_GC;
 	return tot;
@@ -3308,7 +3328,7 @@ sgen_gc_init (void)
 
 	params_opts = mono_gc_params_get();
 	if (params_opts) {
-		opts = g_strsplit (params_opts, ",", -1);
+		opts = g_strsplit_set (params_opts, ",;", -1);   /* KSP (GAME-39): ";" also separates (the stand's game_env uses "," between variables) */
 		for (ptr = opts; *ptr; ++ptr) {
 			char *opt = *ptr;
 			if (g_str_has_prefix (opt, "major=")) {
@@ -3768,6 +3788,45 @@ sgen_stop_world (int generation)
 	binary_protocol_world_stopped (generation, sgen_timestamp (), major_total, major_marked, los_total, los_marked);
 }
 
+/* KSP (GAME-39): per-pause log for the stand (gclog=1 sets GC_PRINT_STATS + GC_LOG_FILE, the same file Boehm writes).
+ * One line per stop-the-world pause: "SGen pause #n gen=G ms=X heap_kib=H"; majors also as Boehm's "Complete collection took N msecs"
+ * so the stand's GC-pause summaries work for both collectors. */
+void sgen_ksp_ms_frag_stats (size_t v [9]);   /* sgen-marksweep.c */
+static FILE *ksp_pause_log;
+static int ksp_pause_log_tried;
+static long ksp_pause_n;
+static void
+ksp_log_pause (int generation, gint64 stw_ticks)   /* SGEN_TV_ELAPSED units: 100 ns ticks */
+{
+	if (!ksp_pause_log_tried) {
+		const char *f = g_getenv ("GC_LOG_FILE");
+		ksp_pause_log_tried = 1;
+		if (f && *f && g_getenv ("GC_PRINT_STATS"))
+			ksp_pause_log = fopen (f, "a");
+	}
+	if (!ksp_pause_log)
+		return;
+	ksp_pause_n++;
+	fprintf (ksp_pause_log, "SGen pause #%ld gen=%d ms=%.3f heap_kib=%lu\n", ksp_pause_n, generation, stw_ticks / 10000.0,
+		(unsigned long)((sgen_nursery_size + major_collector.get_num_major_sections () * major_collector.section_size + los_memory_usage_total) / 1024));
+	if (generation == GENERATION_OLD) {
+		size_t v [9];
+		fprintf (ksp_pause_log, "Complete collection took %ld msecs\n", (long)((stw_ticks + 5000) / 10000));
+		/* GAME-39 fragmentation line (O(1) counters, see sgen_ksp_ms_frag_stats): sections = non-empty major blocks; used/slots/
+		 * swept/freed come from the sweep of major #used_gc (= gc when the sweep finished before the world restarted, gc-1 while a
+		 * concurrent sweep is still running); empty = empty blocks still held, decommitted = of those, decommitted on Windows. */
+		sgen_ksp_ms_frag_stats (v);
+		fprintf (ksp_pause_log, "SGen major #%ld gc=%lu sections=%lu section_kib=%lu used_kib=%lu slots_kib=%lu swept_blocks=%lu freed_blocks=%lu used_gc=%lu"
+			" empty_blocks=%lu decommitted_blocks=%lu los_kib=%lu los_total_kib=%lu nursery_kib=%lu heap_kib=%lu\n",
+			ksp_pause_n, (unsigned long)v [0], (unsigned long)major_collector.get_num_major_sections (), (unsigned long)(v [8] / 1024),
+			(unsigned long)(v [2] / 1024), (unsigned long)(v [3] / 1024), (unsigned long)v [4], (unsigned long)v [5], (unsigned long)v [1],
+			(unsigned long)v [6], (unsigned long)v [7], (unsigned long)(los_memory_usage / 1024), (unsigned long)(los_memory_usage_total / 1024),
+			(unsigned long)(sgen_nursery_size / 1024),
+			(unsigned long)((sgen_nursery_size + major_collector.get_num_major_sections () * major_collector.section_size + los_memory_usage_total) / 1024));
+	}
+	fflush (ksp_pause_log);
+}
+
 /* LOCKING: assumes the GC lock is held */
 void
 sgen_restart_world (int generation)
@@ -3784,6 +3843,7 @@ sgen_restart_world (int generation)
 	world_is_stopped = FALSE;
 
 	sgen_client_restart_world (generation, &stw_time);
+	ksp_log_pause (generation, stw_time);
 
 	binary_protocol_world_restarted (generation, sgen_timestamp ());
 

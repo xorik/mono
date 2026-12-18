@@ -630,6 +630,8 @@ static void CollectMonoImageFromAssembly(MonoAssembly *assembly, void *user_data
 
 
 
+#endif /* HAVE_BDWGC_GC: class reporting is metadata-only, also built for SGen (GAME-39) */
+
 typedef struct ClassReportContext {
 	ClassReportFunc callback;
 	void *user_data;
@@ -738,6 +740,8 @@ mono_unity_class_for_each(ClassReportFunc callback, void *user_data)
 	mono_domain_assembly_foreach(mono_domain_get(), ReportClassesFromAssembly, &reportContext);
 	mono_metadata_generic_class_foreach(ReportGenericClasses, &reportContext);
 }
+
+#if HAVE_BDWGC_GC
 
 MonoManagedMemorySnapshot* mono_unity_capture_memory_snapshot()
 {

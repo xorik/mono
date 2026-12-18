@@ -48,6 +48,10 @@
 #undef FALSE
 #define THREAD_LOCAL_ALLOC 1
 #include "private/pthread_support.h"
+#if HAVE_BDWGC_GC
+#include <private/gc_pmark.h>
+#include <gc_vector.h>
+#endif
 
 #if defined(HOST_DARWIN) && defined(HAVE_PTHREAD_GET_STACKADDR_NP)
 void *pthread_get_stackaddr_np(pthread_t);
@@ -113,6 +117,106 @@ mono_gc_warning (char *msg, GC_word arg)
 
 static void on_gc_notification (GC_EventType event);
 static void on_gc_heap_resize (size_t new_size);
+
+#if HAVE_BDWGC_GC
+/* KSP (GAME-39) runtime switches, read once in mono_gc_base_init before GC_init. Defaults = shipped behaviour.
+ *  MONO_KSP_GC_HEAP_INTERIOR=0   GC_all_interior_pointers=0: heap/roots recognise only object starts; stacks and registers
+ *                                still accept interior pointers (GC_push_all_eager -> GC_mark_and_push_stack -> GC_base);
+ *                                also drops the +1 byte EXTRA_BYTES padding (a 32-byte object no longer takes 48).
+ *  MONO_KSP_GC_PRECISE_ARRAYS=1  arrays of value types with references are marked per element with the element's bitmap
+ *                                (Unity bdwgc 35a51fc + 0159688, mono unity-2020.3-mbe); =2 also outside the root domain.
+ *  MONO_KSP_GC_LONG_DESCR=1      classes with >= 30 reference-bitmap words get a precise (extended) descriptor instead of
+ *                                conservative GC_MALLOC.
+ *  MONO_KSP_GC_RECLAIM_FULLEST=1 sweep/allocate small-object blocks fullest first (bdwgc GC_ksp_reclaim_fullest).
+ *  MONO_KSP_GC_NO_GROW_GC=1      no forced full GC when the finalizer / disappearing-link tables grow (Unity case 1143739).
+ *  MONO_KSP_GC_TOP_DOWN=1        heap sections allocated top-down (high addresses): integers stop looking like heap pointers. */
+static int ksp_precise_arrays;
+static int ksp_long_descr;
+extern int GC_ksp_reclaim_fullest; /* bdwgc reclaim.c */
+extern int GC_ksp_no_grow_gc; /* bdwgc finalize.c */
+extern int GC_unmap_threshold; /* bdwgc allchblk.c */
+extern size_t GC_ksp_unmap_free (size_t min_bytes); /* bdwgc allchblk.c */
+
+/* KSP (GAME-39) exports for the release plugin (GetProcAddress on mono-2.0-bdwgc.dll), same semantics as MonoGc's MgcUnmapFree / MgcSetUnmapAge:
+ *  mono_ksp_gc_unmap_free (min_bytes) -> bytes returned to the OS (free heap blocks >= min_bytes, no collection)
+ *  mono_ksp_gc_set_unmap_age (age)    -> previous age; free blocks idle for `age` collections are unmapped at each GC (stock 6; env GC_UNMAP_THRESHOLD) */
+MONO_API guint64 mono_ksp_gc_unmap_free (guint64 min_bytes) { return (guint64)GC_ksp_unmap_free ((size_t)min_bytes); }
+/* KSP (GAME-39): the active GC settings as text. g_message at init is not visible in KSP (Unity's log is not attached yet),
+ * so the same line is (1) returned by mono_ksp_gc_info and (2) written to ksp-mono-gc.txt next to this DLL (best effort). */
+static char ksp_gc_info [256] = "KSP mono GC: not initialised";
+MONO_API int mono_ksp_gc_info (char *buf, int len) { if (buf && len > 0) g_strlcpy (buf, ksp_gc_info, len); return (int)strlen (ksp_gc_info); }
+static void
+ksp_write_gc_info_file (void)
+{
+#ifdef HOST_WIN32
+	HMODULE self = NULL; wchar_t path [MAX_PATH]; DWORD n; wchar_t *slash; HANDLE h; DWORD w;
+	if (!GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)&ksp_write_gc_info_file, &self))
+		return;
+	n = GetModuleFileNameW (self, path, MAX_PATH);
+	if (n == 0 || n >= MAX_PATH - 20) return;
+	slash = wcsrchr (path, L'\\'); if (!slash) return;
+	wcscpy (slash + 1, L"ksp-mono-gc.txt");
+	h = CreateFileW (path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE) return;
+	WriteFile (h, ksp_gc_info, (DWORD)strlen (ksp_gc_info), &w, NULL); WriteFile (h, "\r\n", 2, &w, NULL);
+	CloseHandle (h);
+#endif
+}
+
+MONO_API int mono_ksp_gc_set_unmap_age (int age) { int old = GC_unmap_threshold; if (age >= 0) GC_unmap_threshold = age; return old; }   /* 0 = unmapping off (bdwgc), 1 = most eager */
+extern unsigned long long GC_ksp_unmap_bytes, GC_ksp_unmap_calls, GC_ksp_remap_bytes, GC_ksp_remap_calls;   /* bdwgc os_dep.c */
+/* out[0..5]: unmapped bytes, unmap calls, remapped (recommitted) bytes, remap calls, current age, GC count (cumulative since start) */
+MONO_API void mono_ksp_gc_unmap_stats (gint64 *out) { out [0] = GC_ksp_unmap_bytes; out [1] = GC_ksp_unmap_calls; out [2] = GC_ksp_remap_bytes; out [3] = GC_ksp_remap_calls; out [4] = GC_unmap_threshold; out [5] = GC_get_gc_no (); }
+extern unsigned long GC_mem_top_down; /* bdwgc os_dep.c (DWORD) */
+
+static int
+ksp_env_int (const char *name, int def)
+{
+	char *v = g_getenv (name);
+	int r = v ? atoi (v) : def;
+	g_free (v);
+	return r;
+}
+
+#define VECTOR_PROC_INDEX 6
+
+static mse * GC_gcj_vector_proc (word * addr, mse * mark_stack_ptr,
+	mse * mark_stack_limit, word env)
+{
+	MonoArray* a = NULL;
+	if (env)
+	{
+		g_assert (env == 1);
+
+		a = (MonoArray*)GC_base (addr);
+	} else {
+		g_assert (addr == GC_base (addr));
+
+		a = (MonoArray*)addr;
+	}
+
+	if (!a->max_length)
+		return mark_stack_ptr;
+
+	mono_array_size_t length = a->max_length;
+	MonoClass* array_type = a->obj.vtable->klass;
+	MonoClass *element_type = array_type->element_class;
+	GC_descr element_desc = (GC_descr)element_type->gc_descr;
+
+	g_assert ((element_desc & GC_DS_TAGS) == GC_DS_BITMAP);
+	g_assert (element_type->valuetype);
+
+	int words_per_element = array_type->sizes.element_size / BYTES_PER_WORD;
+	word *actual_start = (word *)a->vector;
+
+	/* start at first element or resume from last iteration */
+	word *start = env ? addr : actual_start;
+	/* end at last element or max chunk size */
+	word *actual_end = actual_start + length * words_per_element;
+
+	return GC_gcj_vector_mark_proc (mark_stack_ptr, mark_stack_limit, element_desc, start, actual_end, words_per_element);
+}
+#endif
 
 void
 mono_gc_base_init (void)
@@ -212,6 +316,25 @@ mono_gc_base_init (void)
 	/* cache value rather than calling during collection since g_hasenv may take locks and can deadlock */
 	gc_dont_gc_env = g_hasenv ("GC_DONT_GC");
 
+#if HAVE_BDWGC_GC
+#ifndef KSP_DEFAULT_HEAP_INTERIOR0
+#define KSP_DEFAULT_HEAP_INTERIOR0 0
+#endif
+	/* KSP_DEFAULT_HEAP_INTERIOR0=1 (build t2rel2i, GAME-39 A/B only): HEAP_INTERIOR defaults to 0; env =1 turns it back on */
+	if (ksp_env_int ("MONO_KSP_GC_HEAP_INTERIOR", KSP_DEFAULT_HEAP_INTERIOR0 ? 0 : 1) == 0)
+		GC_set_all_interior_pointers (0);
+#ifndef KSP_RELEASE_DEFAULTS
+#define KSP_RELEASE_DEFAULTS 0
+#endif
+	/* KSP_RELEASE_DEFAULTS=1 (release build, GAME-39 decision 19.11): TOP_DOWN + PRECISE_ARRAYS=2 on by default; env still overrides (=0 turns off) */
+	ksp_precise_arrays = ksp_env_int ("MONO_KSP_GC_PRECISE_ARRAYS", KSP_RELEASE_DEFAULTS ? 2 : 0);
+	ksp_long_descr = ksp_env_int ("MONO_KSP_GC_LONG_DESCR", 0);
+	GC_ksp_reclaim_fullest = ksp_env_int ("MONO_KSP_GC_RECLAIM_FULLEST", 0);
+	GC_ksp_no_grow_gc = ksp_env_int ("MONO_KSP_GC_NO_GROW_GC", 0);
+	if (ksp_env_int ("MONO_KSP_GC_TOP_DOWN", KSP_RELEASE_DEFAULTS ? 1 : 0))
+		GC_mem_top_down = 0x00100000; /* MEM_TOP_DOWN: heap sections at the top of the address space */
+#endif
+
 	GC_init ();
 
 	GC_set_warn_proc (mono_gc_warning);
@@ -219,6 +342,15 @@ mono_gc_base_init (void)
 	GC_finalizer_notifier = mono_gc_finalize_notify;
 
 	GC_init_gcj_malloc (5, NULL);
+#if HAVE_BDWGC_GC
+	if (ksp_precise_arrays)
+		GC_init_gcj_vector (VECTOR_PROC_INDEX, GC_gcj_vector_proc);
+	g_snprintf (ksp_gc_info, sizeof (ksp_gc_info), "KSP mono GC: heap_interior=%d precise_arrays=%d long_descr=%d reclaim_fullest=%d no_grow_gc=%d top_down=%d unmap_threshold_env=%s",
+		(int)GC_get_all_interior_pointers (), ksp_precise_arrays, ksp_long_descr, GC_ksp_reclaim_fullest, GC_ksp_no_grow_gc, GC_mem_top_down != 0,
+		g_hasenv ("GC_UNMAP_THRESHOLD") ? "set" : "default");
+	g_message ("%s", ksp_gc_info);
+	ksp_write_gc_info_file ();
+#endif
 	GC_allow_register_threads ();
 
 	params_opts = mono_gc_params_get();
@@ -783,7 +915,11 @@ void*
 mono_gc_make_descr_from_bitmap (gsize *bitmap, int numbits)
 {
 	/* It seems there are issues when the bitmap doesn't fit: play it safe */
+#if HAVE_BDWGC_GC
+	if (numbits >= 30 && !ksp_long_descr)
+#else
 	if (numbits >= 30)
+#endif
 		return GC_NO_DESCRIPTOR;
 	else
 		return (gpointer)GC_make_descriptor ((GC_bitmap)bitmap, numbits);
@@ -866,6 +1002,17 @@ mono_gc_alloc_vector (MonoVTable *vtable, size_t size, uintptr_t max_length)
 		obj = (MonoArray *)GC_GCJ_MALLOC (size, vtable);
 		if (G_UNLIKELY (!obj))
 			return NULL;
+#if HAVE_BDWGC_GC
+	} else if (ksp_precise_arrays && vtable->klass->element_class->valuetype &&
+		vtable->klass->element_class->gc_descr != GC_NO_DESCRIPTOR &&
+		(((GC_descr)vtable->klass->element_class->gc_descr) & GC_DS_TAGS) == GC_DS_BITMAP &&
+		(ksp_precise_arrays == 2 || vtable->domain == mono_get_root_domain ())) {
+		/* GC_gcj_vector_malloc stores the vtable; max_length is set below (the mark proc reads it; a GC that
+		 * sees max_length == 0 before it is set marks nothing, and the new array's elements are all zero) */
+		obj = (MonoArray *)GC_gcj_vector_malloc (size, vtable);
+		if (G_UNLIKELY (!obj))
+			return NULL;
+#endif
 	} else {
 		obj = (MonoArray *)GC_MALLOC (size);
 		if (G_UNLIKELY (!obj))

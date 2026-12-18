@@ -638,7 +638,7 @@ void mono_unity_liveness_stop_gc_world (LivenessState* state)
 {
 	state->onWorldStopCallback();
 #if defined(HAVE_SGEN_GC)
-	sgen_stop_world (1);
+	{ void mono_sgen_unity_stop_world (void); mono_sgen_unity_stop_world (); }   /* GC lock + stop (GAME-39) */
 #elif defined(HAVE_BOEHM_GC)
 	GC_stop_world_external ();
 #else
@@ -649,7 +649,7 @@ void mono_unity_liveness_stop_gc_world (LivenessState* state)
 void mono_unity_liveness_start_gc_world (LivenessState* state)
 {
 #if defined(HAVE_SGEN_GC)
-	sgen_restart_world (1);
+	{ void mono_sgen_unity_start_world (void); mono_sgen_unity_start_world (); }
 #elif defined(HAVE_BOEHM_GC)
 	GC_start_world_external ();
 #else
